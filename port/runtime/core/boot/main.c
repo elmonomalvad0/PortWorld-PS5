@@ -1,0 +1,870 @@
+// mkw entry: reserves the guest address space, parses the command line and runs one mode.
+//
+//   mkw [--exefs DIR] [--romfs DIR|FILE.nup|FILE.nx] [--nup FILE] [--profile DIR] <mode>
+//   mkw --unpack PACKAGE DEST [PREFIX...]   a .nup or .nx dump's files written out (sdk/fs/pack_unpack.c)
+//     --selftest        layout, dispatch table and host-function registry; needs no game files
+//     --replay DIR      a frame capture (PW_CAPTURE, runtime/gfx/cap) replayed through the back end, no game
+//     --probe-loader    load and relocate the modules, check them against the measured 1.2.1 values
+//     --probe-kernel, --probe-audio, --probe-services, --probe-fs    host probes
+//     --probe-gfx-abi   NVN object layouts against nvn.h's reserved sizes; needs no game files
+//     --probe-nvn, --probe-nvn-tex, --probe-window, --probe-vkmem, --probe-vkexec    graphics probes
+//     --probe-astc      the compute ASTC decoder against astc_decode_ldr; needs no game files
+//     --probe-framegen  frame generation's passes on two pictures (PW_FG_PROBE=DIR); needs no game files
+//     --probe-gpu-clocks  whether the driver lowers the GPU clock in idle gaps (PW_CLK_FILL, PW_GPU_CLOCKS); no game files
+
+//     --boot            run the game to the first NVN call
+//     --seconds S       run the game (implies --boot's start-up) until the world clock (game time since the loaded
+//                       save's first frame) passed S seconds, then exit 0 at that present
+//     --shot PNG        with --seconds: save that frame; env PW_GPU=null|vulkan selects the back end
+//     (no mode)         run the game
+//
+// Also here: the runtime services the generated code calls besides rt_dispatch and rt_svc (rt_brk, rt_udf,
+// rt_ticks, the function profiler hook), logging, SHA-256, and the crash reporter (a vectored exception handler that
+// names the lifted function, the guest registers and the guest frame-pointer chain).
+#if defined(__aarch64__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+#ifdef __PROSPERO__   // (ps5) no message boxes on the console: the log line next to each one carries the message
+#define SDL_ShowSimpleMessageBox(flags, title, msg, window) ((void)(msg), 0)
+#else
+#include <SDL3/SDL_messagebox.h>
+#endif
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include "cap.h"
+#include "pack.h"
+#include "cfg.h"
+#include "gamelib.h"
+#include "hacks.h"
+#include "host.h"
+#include "players.h"
+#include "platform/platform.h"
+#include "sha256.h"
+#ifndef __PROSPERO__   // (ps5) no start screen on the console: portworld.ini on the USB drive (docs/FASE4_DISENO.md §5)
+#include "ui/launcher/launcher.h"
+#endif
+
+#define MAX_MODULES 16
+
+// ---- logging, tracing, hashing
+unsigned rt_trace;
+
+// Log file. A game run whose stderr is not a file already (started from Explorer, a shortcut or a console) also
+// writes its log to logs\mkw.log in the selected game folder, so a player has one to attach to a report; run_game.py and
+// `2> file` keep their own file. Each start moves the earlier logs to mkw.1.log .. mkw.4.log. A file stops at 64 MiB
+// (PW_TRACE can write that much). Lines from before log_open wait in a static buffer: mem_init runs first so that
+// nothing else lands in the guest address space, and an earlier open would put the CRT's heap there.
+#define LOG_KEEP 5
+#define LOG_CAP (64ull << 20)
+enum { LOG_EARLY, LOG_FILE, LOG_OFF };
+static int g_log_state;
+static PlatAppend *g_log_file;
+static char g_log_path[PLAT_PATH_MAX * 3];
+static char g_log_early[32768];
+static size_t g_log_early_n;
+static uint64_t g_log_bytes;
+
+#ifdef __PROSPERO__
+void ps5_log_mirror(const char *p, size_t n);   // platform/ps5_log.c: each line also to the Mac over UDP (survives a hang)
+#endif
+
+// A write of the log in progress: since when (ns) and on which thread, for the PS5 heartbeat (ps5_log.c), which says
+// so when one has lasted 2 s (runs 50 and 65: the log stopped at once, heartbeat included; a write stuck on the disk
+// would hold stderr's lock and every thread that logs, game threads too).
+volatile uint64_t rt_log_write_since, rt_log_write_tid;
+
+static void log_write(const char *p, size_t n);
+
+#ifdef __PROSPERO__
+// (ps5) The file writes leave the threads that log: a line goes to the Mac over UDP at once and into a 4 MiB queue that
+// one thread writes to the drive. A write there can stall for seconds (run 66: twice 2.1 s in an hour; run 65 stopped
+// for good 21 s in, every thread that logged waiting behind stderr's lock, game threads too). A full queue drops lines
+// and says how many. rt_log_drain writes what is queued on the calling thread: the fatal and exit paths, last.
+#define LOGQ_CAP (4u << 20)
+static char g_logq[LOGQ_CAP];
+static size_t g_logq_n;
+static uint64_t g_logq_dropped;
+static PlatMutex g_logq_lock = PLAT_MUTEX_INIT;
+static PlatCond g_logq_cv;
+static int g_logq_started;
+
+static size_t logq_take(char *out, size_t cap) {   // under g_logq_lock
+    size_t n = g_logq_n < cap ? g_logq_n : cap;
+    memcpy(out, g_logq, n);
+    memmove(g_logq, g_logq + n, g_logq_n - n);
+    g_logq_n -= n;
+    return n;
+}
+
+static void logq_main(void *arg) {
+    (void)arg;
+    static char chunk[256 << 10];
+    plat_mutex_lock(&g_logq_lock);
+    for (;;) {
+        while (!g_logq_n) plat_cond_wait(&g_logq_cv, &g_logq_lock);
+        size_t n = logq_take(chunk, sizeof chunk);
+        uint64_t dropped = g_logq_dropped;
+        g_logq_dropped = 0;
+        plat_mutex_unlock(&g_logq_lock);
+        log_write(chunk, n);
+        if (dropped) {
+            char note[96];
+            int k = snprintf(note, sizeof note, "[host] log: %llu bytes dropped, the queue to the drive was full\n",
+                             (unsigned long long)dropped);
+            log_write(note, (size_t)k);
+        }
+        plat_mutex_lock(&g_logq_lock);
+    }
+}
+
+void rt_log_drain(void) {
+    static char chunk[256 << 10];
+    for (;;) {
+        plat_mutex_lock(&g_logq_lock);
+        size_t n = logq_take(chunk, sizeof chunk);
+        plat_mutex_unlock(&g_logq_lock);
+        if (!n) return;
+        log_write(chunk, n);
+    }
+}
+#endif
+
+void rt_log_raw(const char *p, size_t n) {
+#ifdef __PROSPERO__
+    ps5_log_mirror(p, n);   // first: the Mac gets the line even when the file write gets stuck
+    plat_mutex_lock(&g_logq_lock);
+    // the queue from the log file's opening on: before it the boot is still setting the platform up (threads too)
+    if (!g_logq_started && __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE) == LOG_FILE) {
+        g_logq_started = 1;
+        plat_cond_init(&g_logq_cv);
+        if (!plat_thread_spawn(logq_main, NULL, "log writer", 0)) g_logq_started = -1;
+    }
+    if (g_logq_started > 0) {
+        if (g_logq_n + n <= LOGQ_CAP) memcpy(g_logq + g_logq_n, p, n), g_logq_n += n;
+        else g_logq_dropped += n;
+        plat_cond_signal(&g_logq_cv);
+        plat_mutex_unlock(&g_logq_lock);
+        return;
+    }
+    plat_mutex_unlock(&g_logq_lock);
+#endif
+    log_write(p, n);
+}
+
+static void log_write(const char *p, size_t n) {
+    uint64_t was = __atomic_exchange_n(&rt_log_write_since, plat_now_ns(), __ATOMIC_RELAXED);
+    if (!was) __atomic_store_n(&rt_log_write_tid, (uint64_t)plat_thread_id(), __ATOMIC_RELAXED);
+    fwrite(p, 1, n, stderr);
+    int state = __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE);
+    if (state == LOG_EARLY) {
+        size_t at = __atomic_fetch_add(&g_log_early_n, n, __ATOMIC_RELAXED);
+        if (at + n <= sizeof g_log_early) memcpy(g_log_early + at, p, n);
+    } else if (state == LOG_FILE) {
+        uint64_t at = __atomic_fetch_add(&g_log_bytes, n, __ATOMIC_RELAXED);
+        if (at + n <= LOG_CAP) {
+            plat_append_write(g_log_file, p, n);
+        } else if (at <= LOG_CAP) {   // the first write past the cap says so, once
+            static const char cut[] = "[host] log: the file reached 64 MiB, the rest of this run goes to stderr only\n";
+            plat_append_write(g_log_file, cut, sizeof cut - 1);
+        }
+    }
+    if (!was) __atomic_store_n(&rt_log_write_since, 0, __ATOMIC_RELAXED);
+}
+
+// Player mode (PW_PLAYER_MODE=1, mkw.ini/portworld.ini player_mode = 1; the FPKG builder's player ini sets it): the
+// game as it should run, nothing that measures it. The log formats and writes only FATAL lines (no vsnprintf for the
+// rest), and the PS5 layer drops its heartbeat, its UDP copy and its memory reports (ps5_log.c, ps5_mem.c). Read
+// once the configuration answers; until then (the boot's first lines) it behaves as before.
+int rt_player_mode(void) {
+    static int pm = -1;
+    if (pm < 0) {
+        const char *cfg_get(const char *name);
+        const char *e = cfg_get("PW_PLAYER_MODE");
+        if (e) pm = *e && atoi(e) != 0;
+    }
+    return pm == 1;
+}
+
+void rt_vlogf(const char *fmt, va_list ap) {
+    if (rt_player_mode() && !strstr(fmt, "FATAL")) return;
+    char buf[2048];
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    if (n > 0) rt_log_raw(buf, n < (int)sizeof buf ? (size_t)n : sizeof buf - 1);
+}
+
+void rt_logf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    rt_vlogf(fmt, ap);
+    va_end(ap);
+}
+
+void rt_log(const char *fmt, ...) {
+    if (rt_player_mode() && !strstr(fmt, "FATAL")) return;   // player mode: FATAL lines only
+    char buf[2048];
+    int n = snprintf(buf, sizeof buf, "[host] ");
+    va_list ap;
+    va_start(ap, fmt);
+    int k = vsnprintf(buf + n, sizeof buf - n - 1, fmt, ap);
+    va_end(ap);
+    n = k < 0 ? n : n + k < (int)sizeof buf - 1 ? n + k : (int)sizeof buf - 2;
+    buf[n++] = '\n';
+    rt_log_raw(buf, n);
+}
+
+const char *rt_log_path(void) {
+    return __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE) == LOG_FILE ? g_log_path : NULL;
+}
+
+// PW_LOG_NAME: the log file's name without .log for a run that is not the player's, NULL for the player's mkw.log.
+// Only letters, digits, '-' and '_' (a name, never a path), and never "mkw" or "mkw.N", which would clobber the rotation.
+static const char *log_name_own(void) {
+    const char *n = getenv("PW_LOG_NAME");
+    if (!n || !*n || strlen(n) > 32 || !strncmp(n, "mkw", 3)) return NULL;
+    for (const char *p = n; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '-' || *p == '_'))
+            return NULL;
+    return n;
+}
+
+// Opens the log file for a game run (game = 1) and writes the buffered lines to it; anything else drops them. Runs on
+// the main thread before the boot starts other threads.
+static void log_open(int game) {
+    char dir[PLAT_PATH_MAX * 3], from[PLAT_PATH_MAX * 3 + 16], to[PLAT_PATH_MAX * 3 + 16];
+    char *cut = NULL;
+    if (game && !plat_stderr_path(dir, sizeof dir) && *cfg_game_dir()) {
+        snprintf(dir, sizeof dir, "%s", cfg_game_dir());
+        cut = dir + strlen(dir);
+    }
+    if (cut && (size_t)(cut - dir) + sizeof "/logs" <= sizeof dir) {
+        strcpy(cut, "/logs");
+        plat_file_mkdir_p(dir);
+        // A run that is not the player's (the setup's warm-up, tools/prepare/prepare.py) names its own file and leaves
+        // mkw.log and its rotation alone: else updating pushed the player's crash out of mkw.log, the file a report
+        // attaches and the start screen reads (#437, 16/11/2026: the attached mkw.log was the 0.1.12 warm-up)
+        const char *own = log_name_own();
+        if (own) {
+            snprintf(g_log_path, sizeof g_log_path, "%s/%s.log", dir, own);
+        } else {
+            for (int i = LOG_KEEP - 1; i > 0; i--) {   // mkw.3.log -> mkw.4.log, ..., mkw.log -> mkw.1.log
+                if (i > 1) snprintf(from, sizeof from, "%s/mkw.%d.log", dir, i - 1);
+                else snprintf(from, sizeof from, "%s/mkw.log", dir);
+                snprintf(to, sizeof to, "%s/mkw.%d.log", dir, i);
+                if (plat_file_exists(from)) plat_file_replace(from, to);
+            }
+            snprintf(g_log_path, sizeof g_log_path, "%s/mkw.log", dir);
+        }
+        g_log_file = plat_append_open(g_log_path);
+    }
+    if (!g_log_file) {
+        __atomic_store_n(&g_log_state, LOG_OFF, __ATOMIC_RELEASE);
+        return;
+    }
+    size_t n = __atomic_load_n(&g_log_early_n, __ATOMIC_RELAXED);
+    if (n > sizeof g_log_early) n = sizeof g_log_early;
+    plat_append_write(g_log_file, g_log_early, n);
+    g_log_bytes = n;
+    __atomic_store_n(&g_log_state, LOG_FILE, __ATOMIC_RELEASE);
+    // the port's version as git describe gave it at build time (tools/build/build.py port_version): "-dirty" or a
+    // commit no release has tells a report from a build with local changes (#88 on 11/11/2026: a log line of a
+    // transcoder that is in no commit)
+    rt_log("log: %s (Port World %s)", g_log_path, rt_port_version);
+}
+
+static void parse_trace(void) {
+    const char *e = cfg_get("PW_TRACE");   // no default: nothing is traced when unset
+    if (!e) return;
+    static const struct { const char *name; unsigned bit; } names[] = {
+        {"svc", RT_TRACE_SVC}, {"host", RT_TRACE_HOSTCALL}, {"fs", RT_TRACE_FS},
+        {"gfx", RT_TRACE_GFX}, {"perf", RT_TRACE_PERF}, {"sched", RT_TRACE_SCHED}, {"audio", RT_TRACE_AUDIO},
+        {"present", RT_TRACE_PRESENT}, {"draw", RT_TRACE_DRAW}, {"all", ~0u}};
+    for (const char *p = e; *p;) {
+        size_t n = strcspn(p, ",");
+        int known = 0;
+        for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
+            if (strlen(names[i].name) == n && !strncmp(p, names[i].name, n)) rt_trace |= names[i].bit, known = 1;
+        if (!known && n) rt_log("PW_TRACE: unknown item '%.*s' (svc, host, fs, gfx, perf, sched, audio, present, draw, all)", (int)n, p);
+        p += n + (p[n] == ',');
+    }
+}
+
+void rt_sha256(const void *p, size_t n, uint8_t out[32]) { sha256(p, n, out); }
+
+// ---- configuration
+static RtConfig cfg;
+const RtConfig *rt_config(void) { return &cfg; }
+
+// ---- runtime services the generated code calls (cpu.h)
+// fnprof_hit: seqwatch.c (PW_SEQ_WATCH, PW_IMPORT_CENSUS)
+
+// The guest's frame chain (x29) before a fatal stop at a guest instruction: the lr alone names only the last caller
+// (1.8.0's first boot stopped in CentralHeap::Free with nothing about who freed).
+static void guest_frames(const Cpu *c) {
+    char d[128];
+    uint64_t fp = c->x[29];
+    for (int n = 0; n < 24 && fp && !(fp & 7) && plat_mem_readable(fp, 16); n++) {
+        uint64_t next = LD64(fp), lr = LD64(fp + 8);
+        rt_logf("  guest frame %2d: %s\n", n, ldr_describe(lr, d, sizeof d));
+        if (next <= fp || next - fp > (64u << 20)) break;
+        fp = next;
+    }
+}
+
+void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) {
+    char at[128], lr[128];
+    guest_frames(c);
+    rt_fatal("brk #%#x at %s (lr %s)", imm, ldr_describe(pc, at, sizeof at), ldr_describe(c->x[30], lr, sizeof lr));
+}
+
+void rt_udf(Cpu *c, uint64_t pc) {
+    char at[128], lr[128];
+    for (int i = 0; i < 31; i++) rt_logf("  x%-2d %016llx%s", i, (unsigned long long)c->x[i], i % 4 == 3 ? "\n" : "");
+    guest_frames(c);
+    rt_fatal("undefined instruction at %s (lr %s)", ldr_describe(pc, at, sizeof at),
+             ldr_describe(c->x[30], lr, sizeof lr));
+}
+
+#if defined(__x86_64__) && !defined(__PROSPERO__)   // (ps5) the console's Zen 2 has them all
+// The runtime and the game code are built for x86-64-v3 (tools/build/build.py ARCH_FLAGS), so on a CPU without AVX2,
+// FMA or BMI2 (AMD FX, Intel before Haswell) the first such instruction kills the process before any log or window:
+// issue #262 (FX-8320) only saw mkw.exe not open. This runs first of all constructors (101; the others, e.g.
+// tick_scale_init's 128-bit multiply, may already use BMI2) and is itself built for the baseline x86-64.
+__attribute__((constructor(101), target("arch=x86-64"))) static void require_x86_64_v3(void) {
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2")) return;
+    const char *msg = "This processor lacks AVX2, which Port World needs for now (for example an AMD FX or an Intel "
+                      "Core older than the 4th generation).";
+    fprintf(stderr, "cpu: %s\n", msg);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Port World", msg, NULL);
+    _Exit(3);
+}
+#endif
+
+// CNTPCT_EL0 at RT_TICK_HZ. The scale is set before main, so no thread reads it half written.
+static PlatScale tick_scale;
+
+__attribute__((constructor)) static void tick_scale_init(void) { tick_scale = plat_scale(RT_TICK_HZ, plat_counter_hz()); }
+
+uint64_t rt_ticks_real(void) { return plat_scaled(tick_scale, plat_counter()); }
+
+uint64_t rt_ticks(void) { return turbo_clock(rt_ticks_real()); }   // core/hacks/turbo.c: faster while the turbo is on
+
+// ---- crash reporter
+typedef struct { uintptr_t host; uint64_t guest; } FnRev;
+static FnRev *fn_rev;
+static uint64_t fn_rev_n;
+
+static int by_host(const void *a, const void *b) {
+    uintptr_t x = ((const FnRev *)a)->host, y = ((const FnRev *)b)->host;
+    return x < y ? -1 : x > y;
+}
+
+// The lifted function that contains a host code address, by the nearest function start below it.
+static uint64_t lifted_function(uintptr_t rip) {
+    if (!fn_rev) {
+        static RtModule mods[MAX_MODULES];
+        int n = rt_linked_modules(mods, MAX_MODULES);
+        uint64_t total = 0;
+        for (int i = 0; i < n; i++) total += mods[i].count;
+        fn_rev = malloc((total ? total : 1) * sizeof *fn_rev);
+        if (!fn_rev) return 0;
+        for (int i = 0; i < n; i++)
+            for (uint64_t k = 0; k < mods[i].count; k++)
+                fn_rev[fn_rev_n++] = (FnRev){(uintptr_t)mods[i].fns[k], mods[i].addrs[k]};
+        qsort(fn_rev, fn_rev_n, sizeof *fn_rev, by_host);
+    }
+    uint64_t lo = 0, hi = fn_rev_n;
+    while (lo < hi) {
+        uint64_t mid = (lo + hi) / 2;
+        if (fn_rev[mid].host <= rip) lo = mid + 1;
+        else hi = mid;
+    }
+    // past the last lifted function the address is other code linked after the game's (the PS5 title links RADV there:
+    // ninth console run, 2026-11-18, a crash in radv_free_memory was reported as the hid function before it)
+    return lo && lo < fn_rev_n ? fn_rev[lo - 1].guest : 0;
+}
+
+static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
+
+static void crash_handler(const PlatCrash *x) {
+    static volatile int32_t busy;
+    if (plat_xchg32(&busy, 1)) plat_exit(71);
+    char d[160];
+    uintptr_t rip = x->rip;
+    rt_logf("FATAL: %s (%#x) at host %p (%s+%#llx)", x->what, x->code, (void *)rip, x->module ? x->module : "mkw",
+            (unsigned long long)x->offset);
+    if (x->access >= 0)
+        rt_logf(", %s address %#llx", x->access == 1 ? "writing" : x->access == 8 ? "executing" : "reading",
+                (unsigned long long)x->addr);
+    rt_log_raw("\n", 1);
+    if (x->ret) {   // a wild jump: who made it, if it was a call
+        uint64_t from = lifted_function(x->ret);
+        rt_logf("  word at rsp %p%s%s\n", (void *)x->ret, from ? ", in lifted function " : "",
+                from ? ldr_describe(from, d, sizeof d) : "");
+    }
+    uint64_t f = lifted_function(rip);
+    if (f) rt_logf("  in lifted function f_%llx = %s\n", (unsigned long long)f, ldr_describe(f, d, sizeof d));
+    Cpu *c = kern_cpu();
+    if (c) {
+        for (int i = 0; i < 31; i++)
+            rt_logf("  x%-2d %016llx%s", i, (unsigned long long)c->x[i], i % 4 == 3 ? "\n" : "");
+        rt_logf("  sp  %016llx\n  pc  %016llx  lr %s\n", (unsigned long long)c->sp, (unsigned long long)c->pc,
+                ldr_describe(c->x[30], d, sizeof d));
+        uint64_t fp = c->x[29];
+        for (int n = 0; n < 32 && fp && !(fp & 7) && readable(fp, 16); n++) {
+            uint64_t next = LD64(fp), lr = LD64(fp + 8);
+            rt_logf("  guest frame %2d: %s\n", n, ldr_describe(lr, d, sizeof d));
+            if (next <= fp || next - fp > (64u << 20)) break;
+            fp = next;
+        }
+    } else {
+        rt_logf("  not on a guest thread\n");
+    }
+    fflush(stderr);
+    plat_exit(71);
+}
+
+// ---- self-test: layout, dispatch table, host-function registry, without game files
+static int failures;
+#define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("  FAIL: " __VA_ARGS__); putchar('\n'); } } while (0)
+
+static double now_s(void) { return (double)plat_now_ns() / 1e9; }
+
+static volatile int host_probe_hits;
+static void host_probe(Cpu *c) { host_probe_hits++; c->x[0] = 42; }
+
+static void check_cpu(void) {
+#if defined(__aarch64__)
+    // tools/build/build.py ARCH_FLAGS: ARMv8.2 with LSE atomics, FP16, RCpc, dot product and CRC32
+    unsigned long hw = getauxval(AT_HWCAP);
+    int ok = (hw & HWCAP_ATOMICS) && (hw & HWCAP_FPHP) && (hw & HWCAP_ASIMDHP) && (hw & HWCAP_LRCPC) &&
+             (hw & HWCAP_ASIMDDP) && (hw & HWCAP_CRC32);
+    printf("cpu: ARMv8.2 (LSE, FP16, RCpc, DotProd, CRC32) %s\n", ok ? "present" : "MISSING");
+    CHECK(ok, "the lifted code is built for ARMv8.2 with LSE, FP16, RCpc, DotProd and CRC32");
+#else
+    __builtin_cpu_init();
+    int ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2");
+    printf("cpu: x86-64-v3 (AVX2, FMA, BMI2) %s\n", ok ? "present" : "MISSING");
+    CHECK(ok, "the lifted code is built for x86-64-v3");
+#endif
+}
+
+// Layout: ascending, no overlap, below 2^39, and inside the window mem_init reserved.
+static void check_layout(void) {
+    const RtGameModule *lay = rt_game()->modules;
+    int n = rt_game()->nmodules;
+    printf("layout: %d modules\n", n);
+    for (int i = 0; i < n; i++) {
+        printf("  %-8s base %#llx  size %#10llx  end %#llx\n", lay[i].name, (unsigned long long)lay[i].base,
+               (unsigned long long)lay[i].size, (unsigned long long)(lay[i].base + lay[i].size));
+        CHECK(lay[i].size > 0, "%s has size 0", lay[i].name);
+        CHECK(lay[i].base % 0x10000 == 0, "%s base is not 64 KiB aligned", lay[i].name);
+        CHECK(lay[i].base + lay[i].size <= RT_KERNEL_BASE, "%s reaches into the kernel region", lay[i].name);
+        if (i) {
+            CHECK(lay[i].base > lay[i - 1].base, "%s base is not above %s", lay[i].name, lay[i - 1].name);
+            CHECK(lay[i - 1].base + lay[i - 1].size <= lay[i].base, "%s overlaps %s", lay[i - 1].name, lay[i].name);
+        }
+        uint64_t end;
+        int ours = plat_mem_state(lay[i].base, lay[i].base + 1, &end) == PLAT_MEM_RESERVED;
+        CHECK(ours, "%s is not inside the reserved module window", lay[i].name);
+    }
+    const RtGuestLayout *g = mem_layout();
+    printf("guest memory: aslr %#llx+%#llx stack %#llx heap %#llx alias %#llx+%#llx kernel %#llx host functions %#llx\n",
+           (unsigned long long)g->aslr.base, (unsigned long long)g->aslr.size, (unsigned long long)g->stack.base,
+           (unsigned long long)g->heap.base, (unsigned long long)g->alias.base, (unsigned long long)g->alias.size,
+           (unsigned long long)g->kernel.base, (unsigned long long)g->hostfn.base);
+    CHECK(g->alias.base + g->alias.size <= lay[0].base && g->heap.base + g->heap.size <= g->alias.base,
+          "guest regions overlap");
+}
+
+// Every function start dispatches to its own function. The word after a start (unless that is a start too), a
+// misaligned address and the word below the module dispatch to nothing.
+static void check_modules(const RtModule *mods, int n) {
+    uint64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        const RtModule *m = &mods[i];
+        const RtGameModule *l = NULL;
+        for (int k = 0; k < rt_game()->nmodules; k++)
+            if (!strcmp(rt_game()->modules[k].name, m->name)) l = &rt_game()->modules[k];
+        CHECK(l && l->base == m->base && l->size == m->size, "%s: linked base/size differ from the layout", m->name);
+
+        uint64_t bad = 0, bad_neg = 0;
+        for (uint64_t k = 0; k < m->count; k++) {
+            uint64_t a = m->addrs[k];
+            if (rt_dispatch_lookup(a) != m->fns[k] && bad++ < 5)
+                printf("  FAIL: %s_fn_addrs[%llu] %#llx does not dispatch to its function\n", m->name,
+                       (unsigned long long)k, (unsigned long long)a);
+            int next_is_start = k + 1 < m->count && m->addrs[k + 1] == a + 4;
+            if ((!next_is_start && rt_dispatch_lookup(a + 4)) || rt_dispatch_lookup(a + 2)) bad_neg++;
+        }
+        if (rt_dispatch_lookup(m->base - 4)) bad_neg++;
+        failures += bad > 0;
+        CHECK(!bad_neg, "%s: %llu addresses that are not function starts dispatch to a function", m->name,
+              (unsigned long long)bad_neg);
+        uint64_t lo = m->count ? m->addrs[0] : 0, hi = m->count ? m->addrs[m->count - 1] : 0;
+        printf("  %-8s %8llu functions, first %#llx, last %#llx: %s\n", m->name, (unsigned long long)m->count,
+               (unsigned long long)lo, (unsigned long long)hi, bad || bad_neg ? "FAIL" : "ok");
+        total += m->count;
+    }
+    printf("  total    %8llu functions\n", (unsigned long long)total);
+}
+
+static void bench(const RtModule *mods, int n) {
+    uint64_t total = 0, sink = 0;
+    double t0 = now_s();
+    for (int i = 0; i < n; i++) {
+        for (uint64_t k = 0; k < mods[i].count; k++) sink += (uintptr_t)rt_dispatch_lookup(mods[i].addrs[k]);
+        total += mods[i].count;
+    }
+    double dt = now_s() - t0;
+    __asm__ volatile("" ::"r"(sink));
+    if (total) printf("lookup: %.1f ns per function start (address order)\n", dt * 1e9 / (double)total);
+}
+
+// Memory SVCs without modules: heap, physical memory in the alias region, a stack move, QueryMemory, GetInfo.
+static void check_memory(void) {
+    const RtGuestLayout *g = mem_layout();
+    RtMemoryInfo q;
+    uint64_t heap = 0, v = 0;
+    int before = failures;
+    CHECK(mem_set_heap_size(0x400000, &heap) == 0 && heap == g->heap.base, "SetHeapSize 4 MiB");
+    memset((void *)(uintptr_t)heap, 0xAB, 0x400000);
+    mem_query(heap + 0x1000, &q);
+    CHECK(q.base == heap && q.size == 0x400000 && q.state == 5 && q.perm == 3, "QueryMemory on the heap");
+    CHECK(mem_set_heap_size(0x300000, &heap) != 0, "SetHeapSize accepts a size that is not a 2 MiB multiple");
+
+    uint64_t a = g->alias.base + 0x100000;
+    CHECK(mem_map_physical(a, 0x10000) == 0, "MapPhysicalMemory");
+    ST64(a + 0x8000, 0x1234);
+    CHECK(mem_map_physical(a - 0x4000, 0x20000) == 0 && LD64(a + 0x8000) == 0x1234,
+          "MapPhysicalMemory over a mapped range lost its contents");
+    mem_query(a, &q);
+    CHECK(q.base == a - 0x4000 && q.size == 0x20000 && q.state == 5, "QueryMemory on mapped alias pages");
+    mem_info(7, &v);
+    CHECK(v == 0x400000 + 0x20000, "GetInfo 7 (used memory) %#llx", (unsigned long long)v);
+
+    uint64_t stack = g->stack.base + 0x100000;
+    ST64(a + 8, 0x99);
+    CHECK(mem_map(stack, a, 0x4000) == 0 && LD64(stack + 8) == 0x99, "MapMemory alias -> stack did not copy");
+    ST64(stack + 0x10, 0x5678);
+    mem_query(stack, &q);
+    CHECK(q.base == stack && q.size == 0x4000 && q.state == 0xB, "QueryMemory on a moved stack");
+    mem_query(a, &q);
+    CHECK(q.base == a && q.state == 5 && q.perm == 0, "QueryMemory on a moved stack's source");
+    CHECK(mem_unmap_physical(a, 0x4000) != 0, "UnmapPhysicalMemory under a moved stack");
+    CHECK(mem_unmap(stack, a, 0x4000) == 0 && LD64(a + 0x10) == 0x5678, "UnmapMemory did not copy the stack back");
+
+    CHECK(mem_unmap_physical(a - 0x4000, 0x20000) == 0, "UnmapPhysicalMemory");
+    mem_query(a, &q);
+    CHECK(q.state == 0 && q.base == g->alias.base && q.size == g->alias.size, "QueryMemory on the free alias region");
+    CHECK(mem_map_physical(a, 0x1000) == 0 && LD64(a + 0x10) == 0 && mem_unmap_physical(a, 0x1000) == 0,
+          "remapped physical memory is not zeroed");
+    // More than the whole pool (MKW's 9.6 GiB; TotK's test mapped 4 GiB), inside the 64 GiB alias region.
+    uint64_t over = (g->pool + 0x200000) & ~0x1fffffull;
+    CHECK(mem_map_physical(g->alias.base, over) == 0x10801,
+          "MapPhysicalMemory beyond the pool is not LimitReached");
+    mem_query(RT_HOSTFN_BASE + 0x40, &q);
+    CHECK(q.state == 0x10 && q.base == RT_HOSTFN_BASE, "QueryMemory on the host-function window");
+    mem_query(g->alias.base + g->alias.size + 0x1000, &q);
+    CHECK(q.state == 3 && q.base == g->alias.base + g->alias.size, "QueryMemory on host memory");
+    CHECK(mem_set_heap_size(0, &heap) == 0, "SetHeapSize 0");
+    printf("memory: heap, physical memory, stack move, QueryMemory, GetInfo: %s\n", failures > before ? "FAIL" : "ok");
+}
+
+static int selftest(void) {
+    static RtModule mods[MAX_MODULES];
+    int n = rt_linked_modules(mods, MAX_MODULES);
+
+    check_cpu();
+    check_layout();
+    uint64_t probe = hostfn_register("<selftest probe>", host_probe);
+
+    double t0 = now_s();
+    hostfn_seal();
+    double dt = now_s() - t0;
+    RtDispatchStats s = rt_dispatch_stats();
+    printf("dispatch: %d modules linked, table covers %#llx-%#llx: %llu slots, %.1f MiB reserved, built in %.0f ms\n",
+           n, (unsigned long long)s.lo, (unsigned long long)s.hi, (unsigned long long)s.slots,
+           (double)s.table_bytes / (1 << 20), dt * 1e3);
+    check_modules(mods, n);
+    CHECK(s.functions > 0, "no functions linked");
+    Cpu *c = plat_aligned_alloc(sizeof(Cpu), 64);
+    memset(c, 0, sizeof *c);
+    uint64_t r = rt_call(c, probe, 1, (uint64_t)7);
+    CHECK(rt_dispatch_lookup(probe) && r == 42 && host_probe_hits == 1 && c->x[30] == 0,
+          "a registered host function does not dispatch through rt_call");
+    uint64_t unused = probe + 16;   // hostfn_seal registers the HOST_FUNCTION entries after the probe's own
+    while (hostfn_name(unused)) unused += 16;
+    CHECK(!rt_dispatch_lookup(unused), "an unregistered host-function address dispatches");
+    CHECK(rt_dispatch_lookup(RT_RET_HOST), "the rt_call return sentinel is not registered");
+    plat_aligned_free(c);
+    bench(mods, n);
+
+    void *k1 = mem_kernel_alloc(0x200, 16), *k2 = mem_kernel_alloc(0x2000, 0x1000);
+    CHECK((uintptr_t)k1 - RT_KERNEL_BASE < RT_KERNEL_SIZE && !((uintptr_t)k2 & 0xFFF) && k1 != k2,
+          "kernel-region allocation");
+    mem_kernel_free(k1, 0x200);
+    CHECK(mem_kernel_alloc(0x200, 16) == k1, "a freed kernel-region block is not reused");
+    check_memory();
+
+    float used, total, proc;
+    plat_mem_info(&used, &total, &proc);
+    if (proc >= 0) printf("process: working set %.0f MiB\n", proc);
+    printf("selftest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
+    return failures ? 1 : 0;
+}
+
+static int usage(const char *argv0) {
+    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR|FILE.nup|FILE.nx] [--nup FILE] [--profile DIR] [--mod NAME]... [--launcher | --play | --selftest | --probe-loader | --probe-plugin | "
+                    "--probe-cfg | --probe-kernel | --probe-audio | --probe-services | --probe-fs | --probe-gfx-abi | "
+                    "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-vkmem | "
+                    "--probe-vkexec | --probe-astc | --probe-framegen | --probe-gpu-clocks | --probe-fps | --probe-discord | --probe-dsu | --probe-texpre | --texpre | --prewarm | --boot |--seconds S [--shot PNG]]\n", argv0);
+    return 2;
+}
+
+// Paths for a copied folder (tools/package_build.py). Per path: PW_EXEFS, PW_ROMFS, PW_PROFILE_DIR, else the
+// selected game folder (exefs, romfs, profile) if it exists, else the path baked in at build time. A relative
+// value is relative to the selected game folder.
+static char pp_exefs[PLAT_PATH_MAX * 2], pp_romfs[PLAT_PATH_MAX * 2], pp_profile[PLAT_PATH_MAX * 2];
+
+static const char *portable_path(const char *dir, const char *var, const char *sub, const char *must, char *out, size_t cap,
+                                 const char *fallback) {
+    const char *e = cfg_get(var);
+    if (e && *e) {
+        int abs_path = e[0] == '\\' || e[0] == '/' || e[1] == ':';
+        if (abs_path) snprintf(out, cap, "%s", e);
+        else snprintf(out, cap, "%s/%s", dir, e);
+        return out;
+    }
+    char probe[PLAT_PATH_MAX * 3];
+    snprintf(out, cap, "%s/%s", dir, sub);
+    if (!must) return plat_dir_exists(out) ? out : fallback;   // a folder of loose files
+    snprintf(probe, sizeof probe, "%s/%s", out, must);
+    return plat_file_exists(probe) ? out : fallback;
+}
+
+static void portable_paths(RtConfig *c) {
+    const char *exe = cfg_game_dir();
+    c->exefs = portable_path(exe, "PW_EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs, c->exefs);
+    // The RomFS: a romfs/ folder of loose files in the selected game folder, as exefs/ (PW_ROMFS, portworld.ini's romfs and
+    // --romfs may also name a .nup package, romfs.c).
+    c->romfs = portable_path(exe, "PW_ROMFS", "romfs", NULL, pp_romfs, sizeof pp_romfs, c->romfs);
+    c->profile = portable_path(exe, "PW_PROFILE_DIR", "profile", ".", pp_profile, sizeof pp_profile, c->profile);
+    if (!*c->profile) {   // the player's build bakes no path in: saves go to profile/ in the selected game folder
+        snprintf(pp_profile, sizeof pp_profile, "%s/profile", exe);
+        plat_file_mkdir_p(pp_profile);
+        c->profile = pp_profile;
+    }
+}
+
+// The start screen (ui/launcher/launcher.cpp) comes first in the player's build (no linked game code) on a plain start, and in
+// build/mkw with --launcher. --play, PW_NO_LAUNCHER=1 or any other mode skip it; Play runs the process again with
+// PW_LAUNCHED=1, so the game claims its address space in a fresh process (and on Windows the window's libraries are
+// gone).
+#ifndef __PROSPERO__
+static int want_launcher(int argc, char **argv) {
+    const char *done = getenv("PW_LAUNCHED"), *off = getenv("PW_NO_LAUNCHER");
+    if ((done && *done) || (off && !strcmp(off, "1"))) return 0;
+    int asked = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--launcher")) asked = 1;
+        else if (!strcmp(argv[i], "--gb-install")) asked = 1, i++;   // GameBanana's 1-Click: the Mods page
+        else if (!strcmp(argv[i], "--exefs") || !strcmp(argv[i], "--romfs") || !strcmp(argv[i], "--nup") ||
+                 !strcmp(argv[i], "--profile"))
+            i++;
+        else return 0;   // --play, a mode, --seconds: straight in
+    }
+    return asked || !rt_game_builtin();
+}
+
+static const char *launcher_romfs_arg;
+
+// Called again by the launcher after setup updates ROMFS: importing and merging must see the path the next game
+// process will read, with exactly the same precedence as startup. An explicit argv path survives setup.
+void launcher_refresh_romfs(void) {
+    const char *romfs = launcher_romfs_arg;
+    if (!romfs)
+        romfs = portable_path(cfg_game_dir(), "PW_ROMFS", "romfs", NULL, pp_romfs, sizeof pp_romfs,
+                              rt_default_romfs);
+    launcher_set_romfs(romfs ? romfs : "");
+}
+
+static int run_launcher(int argc, char **argv) {
+    cfg_init();   // portworld.ini: the settings pages read and write it
+    // the Mods page merges against the same romfs the game will boot: argv wins, else PW_ROMFS / portworld.ini,
+    // else the selected installation, else the baked-in default
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--romfs") || !strcmp(argv[i], "--nup")) launcher_romfs_arg = argv[i + 1];
+    launcher_refresh_romfs();
+    // the players (Profiles page) live in the profile folder the game will use: --profile, else PW_PROFILE_DIR /
+    // portworld.ini, else profile/ in the selected installation
+    const char *profile = NULL;
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--profile")) profile = argv[i + 1];
+    if (!profile) {
+        RtConfig paths = {.profile = rt_default_profile};
+        portable_paths(&paths);
+        profile = paths.profile;
+    }
+    if (profile && *profile) launcher_set_profile(profile);
+    // the same for exefs: an import checks a mod's build id against the game it will run with
+    const char *exefs = NULL;
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--exefs")) exefs = argv[i + 1];
+    if (!exefs)
+        exefs = portable_path(cfg_game_dir(), "PW_EXEFS", "exefs", "main.npdm", pp_exefs, sizeof pp_exefs,
+                              rt_default_exefs);
+    if (exefs) launcher_set_exefs(exefs);
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--gb-install")) launcher_gb_install(argv[i + 1]);
+    if (launcher_run() != LAUNCHER_PLAY) return 0;
+    plat_setenv("PW_LAUNCHED", "1");
+    plat_reexec();
+}
+#endif
+
+#ifdef __PROSPERO__
+void ps5_boot(void);   // (ps5) platform/ps5_sys.c: kernel log, splash, the data folder on the USB drive
+#endif
+
+int main(int argc, char **argv) {
+#ifdef __PROSPERO__
+    ps5_boot();
+#endif
+    // --unpack PACKAGE DEST [PREFIX...]: a packed dump's files written out (sdk/fs/pack_unpack.c), for the setup; first,
+    // as the setup runs it before the game code exists (no address space, launcher or log file needed)
+    if (argc >= 2 && !strcmp(argv[1], "--unpack")) return pack_unpack_main(argc - 2, argv + 2);
+#ifndef __PROSPERO__
+    if (want_launcher(argc, argv)) return run_launcher(argc, argv);
+#endif
+#ifdef __linux__
+    // PW_ALLOW_PTRACE=1: let a debugger attach (tools/run/stacks.py) under yama ptrace_scope 1, without root.
+    const char *pt = getenv("PW_ALLOW_PTRACE");
+    if (pt && !strcmp(pt, "1")) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+    mem_init();   // first: claim the guest address space before anything else can land there; reads portworld.ini
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    plat_crash_hook(crash_handler);
+    parse_trace();
+#ifdef __PROSPERO__
+    { void ps5_tsc_configure(void); ps5_tsc_configure(); }
+#endif
+    prof_start();
+    // Timed guest waits (kernel.c block_inner) sleep in whole milliseconds; at the default 15.6 ms tick a 1 ms wait
+    // costs a full tick. PW_TIMER_1MS=0 keeps the default for comparison.
+    if (cfg_bool("PW_TIMER_1MS")) plat_timer_1ms();
+    cfg = (RtConfig){.exefs = rt_default_exefs, .romfs = rt_default_romfs, .profile = rt_default_profile,
+                     .gpu = cfg_get("PW_GPU")};
+    portable_paths(&cfg);   // command-line paths below still win
+    if (cfg.gpu && strcmp(cfg.gpu, "null") && strcmp(cfg.gpu, "vulkan")) {
+        rt_logf("PW_GPU must be null or vulkan, not '%s'\n", cfg.gpu);
+        return 2;
+    }
+#ifdef __PROSPERO__
+    // (ps5) No command line on the console: replay_dir = DIR in portworld.ini (PW_REPLAY_DIR) replays that capture instead of
+    // starting the game, its pictures to DIR/out (18/11/2026: short tests, the same frames each time, in seconds)
+    {
+        const char *rd = cfg_get("PW_REPLAY_DIR");
+        if (rd && *rd) {
+            log_open(0);
+            char *rargv[] = {(char *)rd, NULL};
+            rt_log("replay: %s instead of the game (PW_REPLAY_DIR)", rd);
+            return cap_replay_main(1, rargv);
+        }
+    }
+#endif
+    // --replay DIR [options]: a capture (runtime/gfx/cap) through the back end, without the game
+    if (argc >= 2 && !strcmp(argv[1], "--replay")) {
+        log_open(0);
+        return cap_replay_main(argc - 2, argv + 2);
+    }
+    const char *mode = NULL;
+    static char extra_mods[1024];   // --mod NAME, repeatable: added to the Mods page's enabled list for this run
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--mod")) {
+            if (++i == argc || strchr(argv[i], ',')) return usage(argv[0]);
+            size_t len = strlen(extra_mods);
+            snprintf(extra_mods + len, sizeof extra_mods - len, "%s%s", len ? "," : "", argv[i]);
+            continue;
+        }
+        // --romfs takes the loose romfs/ folder or a packed dump, .nup or .nx (romfs.c); --nup is the same
+        const char **path = !strcmp(argv[i], "--exefs") ? &cfg.exefs
+                          : !strcmp(argv[i], "--romfs") || !strcmp(argv[i], "--nup") ? &cfg.romfs
+                          : !strcmp(argv[i], "--profile") ? &cfg.profile : NULL;
+        if (path) {
+            if (++i == argc) return usage(argv[0]);
+            *path = argv[i];
+        } else if (!strcmp(argv[i], "--play") || !strcmp(argv[i], "--launcher")) {   // want_launcher's
+        } else if (!strcmp(argv[i], "--seconds")) {
+            char *end;
+            if (++i == argc) return usage(argv[0]);
+            double s = strtod(argv[i], &end);
+            if (*end || !(s > 0) || s > 1e6) return usage(argv[0]);
+            cfg.seconds = s;
+        } else if (!strcmp(argv[i], "--shot")) {
+            if (++i == argc) return usage(argv[0]);
+            cfg.shot = argv[i];
+        } else if (!mode && !strncmp(argv[i], "--", 2)) {
+            mode = argv[i];
+        } else {
+            return usage(argv[0]);
+        }
+    }
+    if (cfg.shot && !cfg.seconds) return usage(argv[0]);
+    if (*extra_mods) {   // another launcher starts the game with its mod on, without touching the player's portworld.ini
+        const char *on = cfg_get("PW_MODS");
+        char list[4096];
+        snprintf(list, sizeof list, "%s%s%s", on && *on ? on : "", on && *on ? "," : "", extra_mods);
+        plat_setenv("PW_MODS", list);
+    }
+    if (cfg.seconds && mode) return usage(argv[0]);
+    // the setup's warm step (--prewarm) keeps its log too, as logs/warm.log (PW_LOG_NAME): until 18/11/2026 it went
+    // nowhere, and prepare.py drops its output, so a prewarm that failed on a player's PC left no trace. Only with its
+    // own name: a --prewarm by hand must not rotate the player's mkw.log
+    log_open(!mode || (!strcmp(mode, "--prewarm") && log_name_own()));
+    // the player the launcher picked (core/base/players.h): its account and save; the lock stays on the folder
+    static char player_profile[PLAT_PATH_MAX * 2];
+    cfg.profile_base = cfg.profile;
+    player_active_dir(cfg.profile, player_profile, sizeof player_profile);
+    cfg.profile = player_profile;
+    if (!mode) {
+        cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
+        rt_boot();
+        return 0;
+    }
+    if (!strcmp(mode, "--selftest")) return selftest();
+    if (!strcmp(mode, "--probe-loader")) return probe_loader();
+    if (!strcmp(mode, "--probe-cfg")) return probe_cfg();
+    if (!strcmp(mode, "--probe-plugin")) return probe_plugin();
+    if (!strcmp(mode, "--probe-kernel")) return probe_kernel();
+    if (!strcmp(mode, "--probe-audio")) return probe_audio();
+    if (!strcmp(mode, "--probe-services")) return probe_services();
+    if (!strcmp(mode, "--probe-fs")) return probe_fs();
+    if (!strcmp(mode, "--probe-gfx-abi")) return probe_gfx_abi();
+    if (!strcmp(mode, "--probe-nvn")) return probe_nvn();
+    if (!strcmp(mode, "--probe-nvn-tex")) return probe_nvn_tex();
+    if (!strcmp(mode, "--probe-window")) return probe_window();
+    if (!strcmp(mode, "--probe-vkmem")) return probe_vkmem();
+    if (!strcmp(mode, "--probe-vkexec")) return probe_vkexec();
+    if (!strcmp(mode, "--probe-astc")) return probe_astc();
+    if (!strcmp(mode, "--probe-framegen")) return probe_framegen();
+    if (!strcmp(mode, "--probe-gpu-clocks")) return probe_gpu_clocks();
+    if (!strcmp(mode, "--probe-fps")) return probe_fps();
+    if (!strcmp(mode, "--probe-discord")) return probe_discord();
+    if (!strcmp(mode, "--probe-dsu")) return probe_dsu();
+    if (!strcmp(mode, "--probe-vkdevice")) return probe_vkdevice();
+
+    if (!strcmp(mode, "--probe-texpre")) return probe_texpre();
+    if (!strcmp(mode, "--texpre")) return vk_texpre_encode();
+    if (!strcmp(mode, "--prewarm")) return vk_pipeline_prewarm_main();
+    if (!strcmp(mode, "--boot")) { cfg.boot = 1; rt_boot(); return 0; }
+    return usage(argv[0]);
+}

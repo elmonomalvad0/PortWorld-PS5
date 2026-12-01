@@ -1,0 +1,32 @@
+; Port World en PS5: la configuración probada (partidas 60-63, 2026-11-18: 15-30 minutos sin cerrarse; docs/CONTINUATION_LOG.md).
+; Rutas relativas a la carpeta de datos (mkwps5). ps5/toolchain/ftp_install.sh la sube como portworld.ini, y las pruebas la
+; restauran al terminar: es la que se usa al lanzar el juego a mano.
+romfs = Mario Kart World + Update 1.8.0.nup
+; la memoria del juego importada en la GPU (sin copias), solo la que está en nuestros bloques (partida 46)
+memory = import
+ps5_gpu_access = 1
+ps5_display = 1920x1080
+; la memoria del juego en bloques nuestros, respaldada por unidades de 64 KiB (partida 60)
+ps5_bigcommit = 1
+; sin texturas dispersas: su relleno de ceros agota el tope de ~32 GiB mapeados de la consola
+sparse_images = 0
+; las texturas de 8192 o más, recortadas a 2048, y las matrices del suelo a 1024: niveles que el juego no escribe
+tex_max = 2048
+tex_array_max = 1024
+; memoria de GPU: la PS5 tiene 12 GB compartidos con el juego
+gpu_mem_limit = 6144
+tex_released_mib = 128
+vram_headroom = 0
+; resolución interna 1080 mientras se termina la memoria (el original en dock usa 1440: se volverá a ella)
+resolution = 1080
+; aviso de escrituras por software (marcas; sin tocar protecciones): de 17 a ~45 fps (p84, 30 min sin fallos)
+ps5_write_watch = 1
+; grabación de comandos en 6 hilos y trozos de 192 dibujos: de 47 a ~57 fps (p88, imagen idéntica)
+replay_par_threads = 6
+replay_par_draws = 192
+; SOLO PRUEBAS (quitar al final 2026-11-19): el contador del menú añade «< 60 fps» por minuto
+perf_overlay_test = 1
+; ritmo fijo a 60 (2026-11-19): el automático saltaba entre 60, 30 y 15 con fotogramas de 17-19 ms (tirones)
+fps = 60
+; sin el borrado conjunto de capas de profundidad: p119b, la mejor medida y buena para the maintainer (2026-11-20)
+depth_clear_all = 0

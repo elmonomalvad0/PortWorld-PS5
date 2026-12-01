@@ -1,0 +1,12 @@
+dump/
+work/
+generated/
+cache/
+keys/
+firmware/
+*.log
+__pycache__/
+*.pyc
+
+*.nup
+Mario Kart World + Update*/
