@@ -1,5 +1,7 @@
 <p align="center"><img src="docs/images/portworld-logo.png" alt="PortWorld-PS5" width="256"></p>
 
+<p align="center"><img src="docs/images/cover.jpg" alt="Plumber Boy Racing Universe: parody cover" width="320"></p>
+
 # PortWorld-PS5
 
 A native PlayStation 5 port of a kart racing game for a current handheld console (version 1.8.0 of the game). It is a static recompilation, not
