@@ -731,7 +731,7 @@ static int run_launcher(int argc, char **argv) {
 #endif
 
 #ifdef __PROSPERO__
-void ps5_boot(void);   // (ps5) platform/ps5_sys.c: kernel log, splash, the data folder on the USB drive
+void ps5_boot(void);   // (ps5) platform/ps5_sys.c: kernel log, splash, the writable data folder
 #endif
 
 int main(int argc, char **argv) {

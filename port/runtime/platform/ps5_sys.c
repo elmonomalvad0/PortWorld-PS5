@@ -47,12 +47,9 @@ void catchReturnFromMain(int status) { title_exit(status); }   // the title's CR
 
 void plat_exit(int code) { title_exit(code); }
 
-// The title's data folder on a USB drive, never the console's internal SSD (CLAUDE.md, docs/FASE4_DISENO.md §4):
-// PW_PS5_ROOT, else the first of /mnt/usb<N>/mkwps5 (N 0-7), /mnt/ext<N>/mkwps5 (N 0-1), /app0/mkwps5 that exists
-// (/app0 only counts when the title folder itself sits on an external drive, as docs/FASE5_PRUEBA.md installs it). It becomes the game folder (PW_GAME_DIR:
-// exefs/, romfs/ or the .nup that portworld.ini names, profile/, logs/, portworld.ini, the pipeline cache and spirv/) and the working
-// directory, so the diagnostics' relative paths (build/, dump/) land on the drive too. Without one the title closes
-// having written nothing. Called first in main (core/boot/main.c), before any setting is read.
+// Select the data folder before any setting is read. It holds the profile, logs, settings and caches, and is also
+// the working directory. Folder installs can keep their game files there too. All-in-one packages read their
+// game files from /app0 and can use the title's persistent /download0 mount when no external data folder is available.
 void ps5_boot(void) {
     // RADV fills every unbound sparse range with zeros unless told otherwise (ps5/patches): leaving the large ones
     // unbacked faulted the GPU (console run 36, 2026-11-18: GPU_FAULT_PAGE_FAULT_ASYNC in ShadowMountPlus's log)
@@ -60,6 +57,7 @@ void ps5_boot(void) {
     ps5_klog_capture_stderr("[mkw] ");   // standard error to the console's kernel log, readable over the network
     rt_logf("ps5: splash dismissed: %d\n", sceSystemServiceHideSplashScreen());
     static char root[64];
+    const int packaged = plat_file_exists("/app0/game.nup");
     const char *e = getenv("PW_PS5_ROOT");
     if (e && *e) snprintf(root, sizeof root, "%s", e);
     // USB drives, then the console's extended storage (exFAT/BFS drives at /mnt/ext<N>), then the title's own folder
@@ -68,7 +66,8 @@ void ps5_boot(void) {
         char probe[64];
         if (n < 8) snprintf(probe, sizeof probe, "/mnt/usb%d/mkwps5", n);
         else if (n < 10) snprintf(probe, sizeof probe, "/mnt/ext%d/mkwps5", n - 8);
-        else snprintf(probe, sizeof probe, "/app0/mkwps5");
+        else if (!packaged) snprintf(probe, sizeof probe, "/app0/mkwps5");
+        else probe[0] = 0;
         // the title folder by its real path before /app0: /app0 (the sandbox's mount of it) refuses chdir and mkdir of an
         // existing directory (console runs 1-7, 2026-11-18), the drive's own path is the same files without that mount
         if (n == 10)
@@ -78,12 +77,12 @@ void ps5_boot(void) {
                 if (plat_dir_exists(real)) snprintf(root, sizeof root, "%s", real);
             }
         if (root[0]) break;
-        if (plat_dir_exists(probe)) snprintf(root, sizeof root, "%s", probe);
+        if (probe[0] && plat_dir_exists(probe)) snprintf(root, sizeof root, "%s", probe);
     }
     // (Port World, 30/11) the all-in-one .ffpkg brings the game and its data inside the image (/app0, read-only):
     // nothing to copy by hand, so the writable data folder (saves, logs, caches) may not exist yet. Make it beside
-    // the titles on the extended storage, else on the first USB drive.
-    if (!root[0] && plat_file_exists("/app0/game.nup")) {
+    // the titles on the extended storage, else on the first USB drive or in the title's persistent data mount.
+    if (!root[0] && packaged) {
         static const char *const homes[] = {"/mnt/ext1/homebrew", "/mnt/ext0/homebrew", "/mnt/usb0"};
         for (int i = 0; i < 3 && !root[0]; i++) {
             if (!plat_dir_exists(homes[i])) continue;
@@ -94,11 +93,15 @@ void ps5_boot(void) {
             mkdir(t, 0755);
             if (plat_dir_exists(t)) snprintf(root, sizeof root, "%s", t);
         }
-        if (root[0]) rt_logf("ps5: data folder made for the all-in-one package: %s\n", root);
+        if (!root[0] && plat_dir_exists("/download0")) {
+            const char *path = "/download0/mkwps5";
+            if (mkdir(path, 0755) == 0 || (plat_dir_exists(path) && access(path, W_OK) == 0))
+                snprintf(root, sizeof root, "%s", path);
+        }
     }
     if (!root[0] || !plat_dir_exists(root)) {
-        rt_logf("ps5: FATAL: no data folder: make a folder mkwps5 on a USB or extended-storage drive "
-                        "or in the title folder (or set PW_PS5_ROOT); nothing is written to the console\n");
+        rt_logf("ps5: FATAL: no data folder: check the title's /download0 mount, "
+                        "provide a writable mkwps5 folder or set PW_PS5_ROOT\n");
         title_exit(71);
     }
     setenv("PW_PS5_ROOT", root, 1);
