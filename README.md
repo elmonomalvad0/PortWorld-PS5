@@ -125,8 +125,10 @@ them used to break that part of the build).
    shaders and the player settings (about 28 GB). It is made from your own copy: never share it.
 2. Copy the package file to the folder your console's game loader reads (extended storage or a USB drive formatted
    as exFAT).
-3. Let the loader register it and start Port World from the home screen. Nothing else to copy: on its first start
-   the game makes its own data folder for saves and logs (`/mnt/ext1/homebrew/PPSA99180/mkwps5/`).
+3. Let the loader register it and start Port World from the home screen. On first start, the game creates a data
+   folder for saves and logs. With no external data folder available, an all-in-one package can use
+   `/download0/mkwps5/` when the launcher provides a writable `/download0` mount. Each data folder has its own
+   profile, so saves from an external data folder do not automatically appear in the internal one.
 
 > [!WARNING]
 > **Windows 11: antivirus false positive.** Microsoft Defender (or another antivirus) may report the builder, or the

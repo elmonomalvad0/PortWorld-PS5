@@ -1,6 +1,6 @@
 // (ps5) PS5 implementation of platform.h, files and directories: linux_fs.c on the console's FreeBSD libc (the parts:
 // ps5_int.h). Changed, each marked: no renameat2 (the check-then-rename linux_fs.c already falls back to) and the
-// temporary folder on the USB drive (docs/FASE4_DISENO.md §4: nothing of ours on the internal SSD).
+// temporary folder under the title's writable data folder.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <sys/types.h>
 #include <sys/file.h>
@@ -362,7 +362,11 @@ int plat_file_fsync(PlatFile *f) { return fsync(fd_of(f)) == 0; }
 
 int plat_temp_dir(char *out, size_t cap) {
     const char *t = getenv("TMPDIR");
-    if (!t || !*t) t = "/mnt/usb0/mkwps5/tmp";   // (ps5) the USB drive, not the internal SSD
+    if (!t || !*t) {
+        const char *root = getenv("PW_PS5_ROOT");
+        if (!root || !*root || snprintf(out, cap, "%s/tmp", root) >= (int)cap) return 0;
+        return mkdir(out, 0755) == 0 || plat_dir_exists(out);
+    }
     size_t n = strlen(t);
     while (n > 1 && t[n - 1] == '/') n--;
     return snprintf(out, cap, "%.*s", (int)n, t) < (int)cap;
