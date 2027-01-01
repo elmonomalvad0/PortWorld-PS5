@@ -1,0 +1,59 @@
+PortWorld-PS5
+=============
+
+PortWorld-PS5 runs Mario Kart World on the PlayStation 5. It contains no game data, keys, firmware or Sony SDK files:
+the player supplies their own copy of the game.
+
+License of the whole
+--------------------
+PortWorld-PS5 as distributed is licensed under the GNU General Public License, version 3 or later (GPL-3.0-or-later;
+full text in COPYING). Every file keeps its own copyright and license: the parts under the MIT License, zlib License
+and other permissive licenses remain under them, and their notices must be kept in any copy.
+
+Copyright notices of included work
+----------------------------------
+MIT License (text below):
+  - mkw-recomp                          Copyright (c) 2026 Adrià                                   (port/LICENSE)
+  - totk-pc-recomp                      Copyright (c) 2026 Valiantsin Dzerakh       (port/runtime: LICENSE.totk-pc-recomp)
+  - LAS Recomp                          Copyright (c) 2026 Peiikai
+  - MacNativeGames                      Copyright (c) 2026 jhaizhou; Copyright (c) 2026 MacNativeGames contributors
+  - Savage Wind Recomp                  Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors
+  - SkyboundTotk                        Copyright (c) 2026 NotRexed
+  - Ryujinx                             Copyright (c) Ryujinx Team and Contributors
+  - nxnative                            Copyright (c) 2026 seedds
+  - Mario Kart World: Pit Stop          Copyright (c) 2026 Adrià (mkw-recomp) and the mkw-pit-stop contributors
+  - NVN headers                         Copyright (c) 2020 h1k421               (port/runtime/gfx/nvn/procs/nvn.h)
+  - musl                                Copyright (c) 2005-2020 Rich Felker and contributors
+  - AMD display-library declarations    Copyright (c) 2016 - 2022 Advanced Micro Devices, Inc.
+
+zlib License:
+  - deko3d                              Copyright (C) 2018-2020 fincs        (full notice in port/runtime/gfx/nvn/tex/nvn_tex.c)
+
+GPL-3.0-or-later (COPYING):
+  - PS5_Vulkan                          Copyright (C) 2026 Mihawk-99; Copyright (C) 2026 BlackBearReloaded
+  - Longshot, Hookshot                  Copyright (C) 2026 the Longshot contributors; NotRexed and the Hookshot contributors
+  - PS5_MihawkGen                       Copyright (C) 2026 Mihawk          (port/runtime/third_party/mihawkgen)
+
+Third-party code in its own folder keeps its own license file there: Dear ImGui, bc7enc, nxformat, MihawkGen,
+AMD FidelityFX, Roboto, nvsass-disassembler and DocumentSASS.
+
+Mario Kart World, Nintendo Switch and Nintendo Switch 2 are trademarks of Nintendo. PlayStation and PS5 are trademarks
+of Sony Interactive Entertainment. PortWorld-PS5 is not affiliated with or endorsed by either.
+
+
+MIT License
+-----------
+Applies to the parts credited above under the MIT License, each with its own copyright line:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -1,0 +1,3 @@
+$r="D:\Claude\PortWorld-PS5"; $c="$r\aspetto\prove\casi"; $x=& "$c\costruisci.ps1"; $x; if("$x" -notmatch 'costruito 0'){ exit 1 }
+Copy-Item "$r\patch\pkg11\param-gioco.json" "$c\kit\sce_sys\param.json" -Force
+& "$r\strumenti\venv\Scripts\python.exe" -I "$c\casi.py" "$c\build\prova.exe" "$c\kit" "$r\aspetto\prove\mini.nup" "$r\aspetto\prove\esito" "$env:TEMP\pwcasi" 2>&1 | Select-Object -Last 40; exit $LASTEXITCODE
